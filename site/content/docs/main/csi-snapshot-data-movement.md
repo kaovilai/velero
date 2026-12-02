@@ -124,7 +124,14 @@ If you use `deletionPolicy: Retain` and the operation fails or is canceled befor
 
 Some storages, such as Ceph RBD, need the base (parent) volume snapshot to still exist when changed blocks are computed: the driver calculates the delta by diffing against the snapshot its change ID refers to. Deleting the backup snapshot after each backup on such storage forces every later incremental backup back to a full read of the allocated blocks, and incremental restores degrade to full restores.
 
-For the **block data mover**, you can opt into base snapshot retention per volume through the volume policy, next to the `dataMover` parameter of the `snapshot` action:
+For the **block data mover**, Velero retains the base snapshot when the CSI driver declares that it requires it, and otherwise when the volume policy asks for it. Two sources decide, in this order:
+
+1. **The driver's declaration.** Velero reads the `SnapshotMetadataService` named after the volume's CSI driver. When its `spec.requireBaseSnapshotForDelta` is set, `true` or `false`, Velero follows it with no user configuration. A volume policy parameter with a different value is ignored, with a warning in the backup log that names both values; the warning counts in the backup's warnings.
+2. **The volume policy parameter.** When the driver does not set the field, `requireBaseSnapshotForDelta` in the volume policy decides; without it nothing is retained.
+
+The field is treated as not set when the driver does not set it, when the cluster's `SnapshotMetadataService` CRD is older than external-snapshot-metadata v1.2.0 (the API server drops the field), and when the driver has no `SnapshotMetadataService` or the CRD is not installed. A failed read is logged as a warning and treated as not set; it never fails the backup. The Velero server needs `get` on `snapshotmetadataservices.cbt.storage.k8s.io`; an install with restricted RBAC must grant it, or every block data mover volume logs a warning and the volume policy parameter decides. The backup log names, per volume, the decision and the source that made it: `Base snapshot retention: true, decided by the CSI driver's SnapshotMetadataService`.
+
+For drivers that do not set the field, opt into base snapshot retention per volume through the volume policy, next to the `dataMover` parameter of the `snapshot` action:
 
 ```yaml
 version: v1
@@ -139,7 +146,7 @@ volumePolicies:
       requireBaseSnapshotForDelta: true
 ```
 
-The parameter defaults to `false`, which is today's behavior: the snapshot is deleted when the backup completes. The file system data mover never retains snapshots, and neither does a volume snapshotted as a member of a VolumeGroupSnapshot.
+The parameter defaults to `false`, which is today's behavior: the snapshot is deleted when the backup completes. The file system data mover never retains snapshots, and neither does a volume snapshotted as a member of a VolumeGroupSnapshot, whatever the driver declares or the policy asks.
 
 When retention applies, Velero owns the retained snapshot's lifecycle:
 
@@ -148,7 +155,7 @@ When retention applies, Velero owns the retained snapshot's lifecycle:
 - When a backup is deleted, Velero requests the deletion of the snapshot its record names. A snapshot that is already gone is deleted successfully.
 - A failed, canceled or interrupted data movement never retains; its snapshot is deleted with the rest of the data movement's resources.
 - Before enabling `requireBaseSnapshotForDelta`, the cluster's `DataUpload` CRD must carry the `retainedCSIStorageSnapshot` status field. On clusters that ship the CRD separately, upgrade the CRD first: while it predates the field, the record cannot be written, and the backups complete without retention, so every later backup of the volume reads in full.
-- The retention decision travels on the `DataUpload` as `spec.dataMoverConfig.requireBaseSnapshotForDelta: "true"`, written only when a policy opts the volume in.
+- The retention decision travels on the `DataUpload` as `spec.dataMoverConfig.requireBaseSnapshotForDelta: "true"`, written only when the driver's declaration or the volume policy decides to retain.
 - `velero backup describe --details` reports the retained snapshot handle per volume.
 
 Some CSI drivers need a secret to delete a snapshot. The secret is recorded with the retained snapshot; for a backup synced to another cluster, the secret must exist in that cluster too.
@@ -324,7 +331,7 @@ For incremental backups using `velero-block`, Velero will automatically fall bac
 - The critical information is missing or cannot be retrieved from the parent snapshot.
 - The parent snapshot is missing in the backup repository.
 
-When fallback occurs, unallocated regions are still skipped and identical data blocks remain deduplicated by the backup repository. The backup description will clearly indicate that a fallback took place: `Backup Type: Incremental (fallen back to Full)`, followed by a `Fallback Reason` line. The reason is also recorded in the `status.fallbackReason` field of the corresponding `DataUpload` CR: `no usable parent backup`, `base snapshot gone`, `CBT service unavailable` or `driver error`, each with the underlying error, and, when the previous backup of the volume did not retain its snapshot, `base snapshot not retained by the previous backup`. Operational detail is still captured in `status.activities`.
+When fallback occurs, unallocated regions are still skipped and identical data blocks remain deduplicated by the backup repository. The backup description will clearly indicate that a fallback took place: `Backup Type: Incremental (fallen back to Full)`. In addition, the reason for the fallback is captured in the `status.activities` field of the corresponding `DataUpload` CR.
 
 ### Monitoring Backup Progress
 

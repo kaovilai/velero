@@ -407,32 +407,16 @@ func (p *pvcBackupItemAction) Execute(
 
 		// Base snapshot retention is decided here, once, server-side: the policy
 		// ConfigMap is not guaranteed to be readable from the node-agent, so the
-		// decision travels on the DataUpload instead. Retention applies to the
+		// decision travels on the DataUpload instead. Both sources apply to the
 		// block data mover only; for any other data mover the parameter is
-		// ignored with a warning.
-		requireBaseSnapshotForDelta := vh.GetRequireBaseSnapshotForDeltaFromActionParameters(item, kuberesource.PersistentVolumeClaims)
+		// ignored with a warning, and no driver is asked.
 		effectiveDataMover := backup.Spec.DataMover
 		if dataMoverFromVolumePolicy != "" {
 			effectiveDataMover = dataMoverFromVolumePolicy
 		}
-		if requireBaseSnapshotForDelta && effectiveDataMover != datamover.DataMoverTypeVeleroBlock {
-			dataUploadLog.Warnf(
-				"The %q parameter of the volume policy is only supported for the %q data mover, but the volume is backed up by %q; ignoring it",
-				"requireBaseSnapshotForDelta", datamover.DataMoverTypeVeleroBlock, effectiveDataMover)
-			requireBaseSnapshotForDelta = false
-		}
-		// A VolumeGroupSnapshot member's backend snapshot belongs to the group
-		// and is released only with the VolumeGroupSnapshotContent: the
-		// sidecar never issues DeleteSnapshot for a member content, so the
-		// retained-snapshot deletion could not delete it on its own. The
-		// policy is ignored, with a warning, and the member keeps the
-		// VolumeGroupSnapshot lifecycle it has today (design, Non Goals).
-		if requireBaseSnapshotForDelta && isVolumeGroupSnapshotMember(vs, vsc) {
-			dataUploadLog.Warnf(
-				"The %q parameter of the volume policy is ignored for VolumeSnapshot %s/%s, which is a member of VolumeGroupSnapshot %s; a group member's snapshot is released with the group and cannot be retained on its own",
-				"requireBaseSnapshotForDelta", vs.Namespace, vs.Name, ptr.Deref(vs.Status.VolumeGroupSnapshotName, ""))
-			requireBaseSnapshotForDelta = false
-		}
+		requireBaseSnapshotForDelta := p.decideBaseSnapshotRetention(
+			vh.GetRequireBaseSnapshotForDeltaFromActionParameters(item, kuberesource.PersistentVolumeClaims),
+			effectiveDataMover, vs, vsc, dataUploadLog)
 
 		dataUploadLog.Info("Starting data upload of backup")
 
@@ -1309,4 +1293,63 @@ func setPVCStorageResourceRequest(
 				pvc.Namespace, pvc.Name, rs.String())
 		}
 	}
+}
+
+// decideBaseSnapshotRetention decides whether the snapshot of a volume backed
+// up by the data mover is retained as the next backup's base, and logs the
+// decision with its source. policy is the requireBaseSnapshotForDelta
+// parameter of the matching volume policy, nil when unset.
+func (p *pvcBackupItemAction) decideBaseSnapshotRetention(
+	policy *bool,
+	dataMover string,
+	vs *snapshotv1api.VolumeSnapshot,
+	vsc *snapshotv1api.VolumeSnapshotContent,
+	log logrus.FieldLogger,
+) bool {
+	if dataMover != datamover.DataMoverTypeVeleroBlock {
+		if boolptr.IsSetToTrue(policy) {
+			log.Warnf(
+				"The %q parameter of the volume policy is only supported for the %q data mover, but the volume is backed up by %q; ignoring it",
+				"requireBaseSnapshotForDelta", datamover.DataMoverTypeVeleroBlock, dataMover)
+		}
+		return false
+	}
+
+	var driver *bool
+	driverName := ""
+	if vsc != nil {
+		driverName = vsc.Spec.Driver
+		driver = driverRequiresBaseSnapshotForDelta(context.Background(), p.crClient, driverName, log)
+	}
+
+	// A VolumeGroupSnapshot member's backend snapshot belongs to the group
+	// and is released only with the VolumeGroupSnapshotContent: the sidecar
+	// never issues DeleteSnapshot for a member content, so the
+	// retained-snapshot deletion could not delete it on its own. Neither
+	// source retains it, and the member keeps the VolumeGroupSnapshot
+	// lifecycle it has today (design, Non Goals).
+	if isVolumeGroupSnapshotMember(vs, vsc) {
+		group := ptr.Deref(vs.Status.VolumeGroupSnapshotName, "")
+		if boolptr.IsSetToTrue(policy) {
+			log.Warnf(
+				"The requireBaseSnapshotForDelta parameter of the volume policy is ignored for VolumeSnapshot %s/%s, which is a member of VolumeGroupSnapshot %s; a group member's snapshot is released with the group and cannot be retained on its own",
+				vs.Namespace, vs.Name, group)
+		}
+		if boolptr.IsSetToTrue(driver) {
+			log.Infof(
+				"The SnapshotMetadataService of CSI driver %s requires the base snapshot for delta, but VolumeSnapshot %s/%s is a member of VolumeGroupSnapshot %s, whose snapshots are not retained",
+				driverName, vs.Namespace, vs.Name, group)
+		}
+		log.Infof("Base snapshot retention: false, VolumeSnapshot %s/%s is a member of VolumeGroupSnapshot %s", vs.Namespace, vs.Name, group)
+		return false
+	}
+
+	retain, decidedBy, policyIgnored := decideBaseSnapshotRetention(driver, policy)
+	if policyIgnored {
+		log.Warnf(
+			"The requireBaseSnapshotForDelta parameter of the volume policy is %t, but the SnapshotMetadataService of CSI driver %s sets it to %t; following the driver and ignoring the volume policy",
+			*policy, driverName, *driver)
+	}
+	log.Infof("Base snapshot retention: %t, decided by %s", retain, decidedBy)
+	return retain
 }
