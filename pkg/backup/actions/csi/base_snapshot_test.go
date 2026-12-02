@@ -21,13 +21,13 @@ import (
 	"errors"
 	"testing"
 
+	snapshotmetadataservicev1beta1 "github.com/kubernetes-csi/external-snapshot-metadata/client/apis/snapshotmetadataservice/v1beta1"
 	snapshotv1api "github.com/kubernetes-csi/external-snapshotter/client/v8/apis/volumesnapshot/v1"
 	"github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,16 +41,16 @@ const smsTestDriver = "rbd.csi.ceph.com"
 // snapshotMetadataService builds the SnapshotMetadataService of the test
 // driver; a nil require leaves the field unset, as a CRD that predates it
 // stores the object.
-func snapshotMetadataService(require *bool) *unstructured.Unstructured {
-	sms := &unstructured.Unstructured{}
-	sms.SetGroupVersionKind(snapshotMetadataServiceGVK)
-	sms.SetName(smsTestDriver)
-	spec := map[string]any{"address": "csi-snapshot-metadata.rook-ceph:6443", "audience": "velero", "caCert": "Y2E="}
-	if require != nil {
-		spec["requireBaseSnapshotForDelta"] = *require
+func snapshotMetadataService(require *bool) *snapshotmetadataservicev1beta1.SnapshotMetadataService {
+	return &snapshotmetadataservicev1beta1.SnapshotMetadataService{
+		ObjectMeta: metav1.ObjectMeta{Name: smsTestDriver},
+		Spec: snapshotmetadataservicev1beta1.SnapshotMetadataServiceSpec{
+			Address:                     "csi-snapshot-metadata.rook-ceph:6443",
+			Audience:                    "velero",
+			CACert:                      []byte("ca"),
+			RequireBaseSnapshotForDelta: require,
+		},
 	}
-	sms.Object["spec"] = spec
-	return sms
 }
 
 // TestDecideBaseSnapshotRetention proves the precedence: the driver's
@@ -227,7 +227,7 @@ func TestDriverRequiresBaseSnapshotForDelta(t *testing.T) {
 		{name: "field false", objs: []runtime.Object{snapshotMetadataService(ptr.To(false))}, want: ptr.To(false)},
 		{name: "field unset, or pruned by a CRD that predates it", objs: []runtime.Object{snapshotMetadataService(nil)}},
 		{name: "no SnapshotMetadataService for the driver"},
-		{name: "no SnapshotMetadataService CRD in the cluster", getErr: &meta.NoKindMatchError{GroupKind: snapshotMetadataServiceGVK.GroupKind()}},
+		{name: "no SnapshotMetadataService CRD in the cluster", getErr: &meta.NoKindMatchError{GroupKind: snapshotmetadataservicev1beta1.SchemeGroupVersion.WithKind("SnapshotMetadataService").GroupKind()}},
 		{name: "the read fails", getErr: errors.New("forbidden"), wantWarn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
