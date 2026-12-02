@@ -101,19 +101,6 @@ func (a *Action) validate() error {
 		return fmt.Errorf("invalid action type %s", a.Type)
 	}
 
-	// The snapshot action validates its parameter names against a closed list:
-	// a typo such as "requireBaseSnapshotForDeltas" would otherwise read as false and silently
-	// turn every incremental back into a full backup. The custom action keeps
-	// accepting arbitrary parameters, which it passes to plugins.
-	if a.Type == Snapshot {
-		for name := range a.Parameters {
-			if _, ok := validSnapshotActionParameters[name]; !ok {
-				return fmt.Errorf("unknown parameter %q for the %q action, valid parameters are %q, %q, %q",
-					name, Snapshot, DataMoverParameter, SnapshotClassParameter, RequireBaseSnapshotForDeltaParameter)
-			}
-		}
-	}
-
 	// validate parameters
 	if raw, ok := a.Parameters[DataMoverParameter]; ok {
 		// the dataMover parameter is only meaningful for the snapshot action

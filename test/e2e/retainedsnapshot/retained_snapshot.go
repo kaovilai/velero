@@ -104,7 +104,10 @@ volumePolicies:
 `, velerotest.StorageClassName)
 
 // policyOffYAML sets the volume policy parameter to false; the CSI driver's
-// SnapshotMetadataService, when it sets the field, decides over it.
+// SnapshotMetadataService, when it sets the field, decides over it. It also
+// carries a parameter name outside the snapshot action's closed list, which
+// does not fail validation: the backup logs one warning that lists the
+// allowed names.
 var policyOffYAML = fmt.Sprintf(`version: v1
 volumePolicies:
 - conditions:
@@ -115,7 +118,11 @@ volumePolicies:
     parameters:
       dataMover: velero-block
       requireBaseSnapshotForDelta: false
-`, velerotest.StorageClassName)
+      %s: true
+`, velerotest.StorageClassName, unknownSnapshotParameter)
+
+// unknownSnapshotParameter is a typo of requireBaseSnapshotForDelta.
+const unknownSnapshotParameter = "requireBaseSnapshotsForDelta"
 
 var RetainedSnapshotLifecycleTest = func() {
 	Context("velero-block backup retains its snapshot and the backup deletion deletes it from the storage",
@@ -1568,6 +1575,10 @@ func (c *autoDetectCase) Backup() error {
 	c.expectReleased(c.handles[0], c.backups[1])
 	c.expectDecidedBy(c.backups[1], true, decidedByDriver, true)
 	c.expectPolicyIgnored(c.backups[1], false, true)
+	By("The unknown parameter name of the policy did not fail the backup: one warning lists the allowed names")
+	unknownWarning := fmt.Sprintf("The volume policies set unknown parameters %s on the \\\"snapshot\\\" action, which are ignored; the allowed parameters are dataMover, requireBaseSnapshotForDelta, snapshotClass.", unknownSnapshotParameter)
+	Expect(strings.Count(c.backupLog(c.backups[1]), unknownWarning)).To(Equal(1), "backup log of %s", c.backups[1])
+	Expect(c.backupWarnings(c.backups[1])).To(BeNumerically(">=", 2), "the ignored policy value and the unknown name each count")
 
 	By("Driver false, policy true: the driver decides, nothing is retained, the retained parent stays")
 	c.setDriverRequiresBaseSnapshot(ptr.To(false))

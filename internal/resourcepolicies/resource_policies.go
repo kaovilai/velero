@@ -19,6 +19,7 @@ package resourcepolicies
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/cockroachdb/errors"
@@ -69,16 +70,57 @@ const (
 	RequireBaseSnapshotForDeltaParameter = "requireBaseSnapshotForDelta"
 )
 
-// validSnapshotActionParameters is the closed list of parameter names accepted for
-// the snapshot action. A typo such as "requireBaseSnapshotForDeltas" would otherwise read as
-// false and silently turn every incremental back into a full backup, a data-volume
-// change no log line at backup time makes visible, so unknown parameter names fail
-// validation instead. The custom action keeps accepting arbitrary parameters,
-// because it passes them to plugins.
+// validSnapshotActionParameters is the closed list of parameter names of the
+// snapshot action. A typo such as "requireBaseSnapshotsForDelta" would otherwise
+// read as false and silently turn every incremental back into a full backup.
+// An unknown name does not fail validation in this release, so existing
+// policies with extra keys keep working after a patch upgrade: the backup logs
+// one warning listing the allowed names, counted in its warnings (see
+// UnknownSnapshotActionParameters). It becomes a validation error in 1.20.
+// The custom action keeps accepting arbitrary parameters, which it passes to
+// plugins.
 var validSnapshotActionParameters = map[string]struct{}{
 	DataMoverParameter:                   {},
 	SnapshotClassParameter:               {},
 	RequireBaseSnapshotForDeltaParameter: {},
+}
+
+// SnapshotActionParameterNames returns the closed list of parameter names of
+// the snapshot action, sorted.
+func SnapshotActionParameterNames() []string {
+	names := make([]string, 0, len(validSnapshotActionParameters))
+	for name := range validSnapshotActionParameters {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// UnknownSnapshotActionParameters returns, sorted and without duplicates, the
+// parameter names of the snapshot actions of the volume policies that are not
+// in the closed list. Validation accepts them in this release; the caller
+// warns about them in the backup log.
+func (p *Policies) UnknownSnapshotActionParameters() []string {
+	if p == nil {
+		return nil
+	}
+	unknown := map[string]struct{}{}
+	for _, policy := range p.volumePolicies {
+		if policy.action.Type != Snapshot {
+			continue
+		}
+		for name := range policy.action.Parameters {
+			if _, ok := validSnapshotActionParameters[name]; !ok {
+				unknown[name] = struct{}{}
+			}
+		}
+	}
+	names := make([]string, 0, len(unknown))
+	for name := range unknown {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // validDataMovers is the set of data mover values accepted in the snapshot

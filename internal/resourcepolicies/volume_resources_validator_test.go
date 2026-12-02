@@ -843,15 +843,14 @@ func TestValidateForRestore(t *testing.T) {
 	}
 }
 
-// TestActionValidateSnapshotParameterClosedList checks that the snapshot action
-// validates its parameter names against a closed list: a typo such as
-// "requireBaseSnapshotForDeltas" must fail validation instead of silently reading as false,
-// while the custom action keeps accepting arbitrary parameters.
-func TestActionValidateSnapshotParameterClosedList(t *testing.T) {
+// TestActionValidateSnapshotParameterNames checks that an unknown parameter
+// name on the snapshot action does not fail validation in this release -- the
+// backup warns about it instead -- and that the other actions keep accepting
+// arbitrary parameters.
+func TestActionValidateSnapshotParameterNames(t *testing.T) {
 	testCases := []struct {
-		name    string
-		action  *Action
-		wantErr string
+		name   string
+		action *Action
 	}{
 		{
 			name: "snapshot action with all known parameters",
@@ -862,18 +861,16 @@ func TestActionValidateSnapshotParameterClosedList(t *testing.T) {
 			}},
 		},
 		{
-			name:    "snapshot action with a typoed requireBaseSnapshotForDelta parameter fails",
-			action:  &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDeltas": true}},
-			wantErr: `unknown parameter "requireBaseSnapshotForDeltas" for the "snapshot" action`,
+			name:   "snapshot action with a typoed requireBaseSnapshotForDelta parameter",
+			action: &Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotsForDelta": true}},
 		},
 		{
-			name:    "snapshot action with an unknown parameter fails",
-			action:  &Action{Type: Snapshot, Parameters: map[string]any{"csiSnapshotTimeout": "10m"}},
-			wantErr: `unknown parameter "csiSnapshotTimeout" for the "snapshot" action`,
+			name:   "snapshot action with an unknown parameter",
+			action: &Action{Type: Snapshot, Parameters: map[string]any{"csiSnapshotTimeout": "10m"}},
 		},
 		{
 			name:   "custom action keeps accepting arbitrary parameters",
-			action: &Action{Type: Custom, Parameters: map[string]any{"anything": "goes", "requireBaseSnapshotForDeltas": true}},
+			action: &Action{Type: Custom, Parameters: map[string]any{"anything": "goes", "requireBaseSnapshotsForDelta": true}},
 		},
 		{
 			name:   "skip action keeps accepting arbitrary parameters",
@@ -887,14 +884,31 @@ func TestActionValidateSnapshotParameterClosedList(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := tc.action.validate()
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
-				return
-			}
-			require.NoError(t, err)
+			require.NoError(t, tc.action.validate())
 		})
 	}
+}
+
+// TestUnknownSnapshotActionParameters checks the names the backup warns
+// about: the parameter names of every snapshot action outside the closed list,
+// sorted and without duplicates, and none from other actions.
+func TestUnknownSnapshotActionParameters(t *testing.T) {
+	policies := &Policies{
+		version: "v1",
+		volumePolicies: []volPolicy{
+			{action: Action{Type: Snapshot, Parameters: map[string]any{"dataMover": "velero-block", "requireBaseSnapshotsForDelta": true}}},
+			{action: Action{Type: Snapshot, Parameters: map[string]any{"csiSnapshotTimeout": "10m", "requireBaseSnapshotsForDelta": true}}},
+			{action: Action{Type: Custom, Parameters: map[string]any{"pluginKey": "x"}}},
+			{action: Action{Type: Snapshot, Parameters: map[string]any{"requireBaseSnapshotForDelta": true}}},
+		},
+	}
+	require.NoError(t, policies.Validate())
+	assert.Equal(t, []string{"csiSnapshotTimeout", "requireBaseSnapshotsForDelta"}, policies.UnknownSnapshotActionParameters())
+
+	assert.Empty(t, (&Policies{version: "v1", volumePolicies: []volPolicy{{action: Action{Type: Snapshot, Parameters: map[string]any{"snapshotClass": "c"}}}}}).UnknownSnapshotActionParameters())
+	var none *Policies
+	assert.Empty(t, none.UnknownSnapshotActionParameters())
+	assert.Equal(t, []string{"dataMover", "requireBaseSnapshotForDelta", "snapshotClass"}, SnapshotActionParameterNames())
 }
 
 // TestActionValidateRequireBaseSnapshotForDelta checks the strict validation of the
