@@ -40,20 +40,21 @@ func (d *DataUploadDeleteAction) Execute(input *velero.DeleteItemActionExecuteIn
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(input.Item.UnstructuredContent(), &du); err != nil {
 		return errors.WithStack(errors.Wrapf(err, "failed to convert input.Item from unstructured"))
 	}
-	// Only create ConfigMaps when the DataUpload's owning backup (its
-	// velero.io/backup-name label) matches the backup currently being deleted.
-	// Two other cases reach this code path and must be skipped, because the
-	// resulting CM would be unmatchable and only adds etcd churn:
+	// Act only when the DataUpload's owning backup (its velero.io/backup-name
+	// label) matches the backup currently being deleted: both the deletion of
+	// its retained snapshot and the snapshot-info ConfigMap sit behind this
+	// check. Two other cases reach this code path and must be skipped:
 	//
-	//  1. The label is missing. We have no verifiable owner, so a CM created
-	//     with the executing backup's label is a guess that the deletion
-	//     cannot rely on.
+	//  1. The label is missing. We have no verifiable owner, so neither the
+	//     snapshot nor a CM created with the executing backup's label can be
+	//     attributed to this backup.
 	//  2. The label names a different backup. Velero does not support
 	//     self-protection, so this almost always means the velero namespace
 	//     was captured in a backup tarball and the DataUpload CR belongs to
-	//     an unrelated backup. Creating a CM labeled with the executing
-	//     backup mislabels the snapshot and causes the real owning backup's
-	//     deletion to miss it, leaking the snapshot in the storage.
+	//     an unrelated backup. Deleting its retained snapshot would turn the
+	//     next backup of that live backup's volume into a full read, and a CM
+	//     labeled with the executing backup mislabels the snapshot so the
+	//     real owning backup's deletion misses it.
 	//
 	// Both cases warn so misconfigured installs surface in logs.
 	owner := du.Labels[velerov1.BackupNameLabel]
@@ -61,8 +62,8 @@ func (d *DataUploadDeleteAction) Execute(input *velero.DeleteItemActionExecuteIn
 	case owner == "":
 		d.logger.Warnf(
 			"DataUpload %q has no %q label, so its owning backup cannot be verified; "+
-				"skipping ConfigMap creation because a CM without a verifiable owner "+
-				"cannot be matched back to its snapshot at backup deletion time.",
+				"skipping the deletion of its retained snapshot and the snapshot-info ConfigMap, "+
+				"because neither can be attributed to this backup without a verifiable owner.",
 			du.Name, velerov1.BackupNameLabel,
 		)
 		return nil
@@ -71,14 +72,16 @@ func (d *DataUploadDeleteAction) Execute(input *velero.DeleteItemActionExecuteIn
 			"DataUpload %q belongs to backup %q but is being deleted under backup %q; "+
 				"this almost always means the velero namespace was included in a backup tarball. "+
 				"Velero does not support self-protection — exclude the velero namespace from your schedules. "+
-				"Skipping ConfigMap creation to avoid mislabeling.",
+				"Skipping the deletion of its retained snapshot, which the owning backup may still use as its base, "+
+				"and the snapshot-info ConfigMap, to avoid mislabeling.",
 			du.Name, owner, input.Backup.Name,
 		)
 		return nil
 	}
 	// A retained snapshot the rolling base did not release yet belongs to this
-	// backup and is deleted here, synchronously, before the repository data:
-	// a failure fails the delete actions, which fails the deletion request
+	// backup: its deletion is issued here, before the ConfigMap and the
+	// repository data, without waiting for the driver. A deletion that cannot
+	// be issued fails the delete actions, which fails the deletion request
 	// before the repository data, the DataUploads and the tarball are touched,
 	// so the backup stays deletable on retry.
 	if err := d.deleteRetainedSnapshot(input.Backup, du); err != nil {

@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -250,9 +251,11 @@ func TestDataUploadDeleteActionIssuesRetainedSnapshotDeletion(t *testing.T) {
 	tests := []struct {
 		name       string
 		tarball    func(*velerov2alpha1.DataUpload)
+		owner      *string // the velero.io/backup-name label; nil keeps the executing backup, "" removes it
 		local      bool
 		gone       bool
 		wantIssued bool
+		wantWarn   string
 	}{
 		{
 			// Also the Completed DataUpload deleted through the API: the
@@ -291,11 +294,33 @@ func TestDataUploadDeleteActionIssuesRetainedSnapshotDeletion(t *testing.T) {
 			name:    "a DataUpload without a record",
 			tarball: func(*velerov2alpha1.DataUpload) {},
 		},
+		{
+			// The velero namespace captured in another backup's tarball: the
+			// snapshot is the live base of the owning backup's volume.
+			name: "a record of a DataUpload owned by another backup is not deleted",
+			tarball: func(du *velerov2alpha1.DataUpload) {
+				du.Status.RetainedCSIStorageSnapshot = retainedRecord(deleteTestHandle, "rbd.csi.ceph.com")
+			},
+			owner:    ptr.To("hourly-backup"),
+			wantWarn: "Skipping the deletion of its retained snapshot",
+		},
+		{
+			name: "a record of a DataUpload without a backup-name label is not deleted",
+			tarball: func(du *velerov2alpha1.DataUpload) {
+				du.Status.RetainedCSIStorageSnapshot = retainedRecord(deleteTestHandle, "rbd.csi.ceph.com")
+			},
+			owner:    ptr.To(""),
+			wantWarn: "skipping the deletion of its retained snapshot",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			tarball := newCompletedDataUpload("daily-backup-abcde", "daily-backup")
+			owner := "daily-backup"
+			if tc.owner != nil {
+				owner = *tc.owner
+			}
+			tarball := newCompletedDataUpload("daily-backup-abcde", owner)
 			tarball.Spec.DataMover = "velero-block"
 			tc.tarball(tarball)
 			var objs []runtime.Object
@@ -306,13 +331,24 @@ func TestDataUploadDeleteActionIssuesRetainedSnapshotDeletion(t *testing.T) {
 			}
 			sidecar := &fakeSidecar{snapshots: map[string]bool{deleteTestHandle: !tc.gone}}
 			crClient := sidecar.client(t, objs...)
-			action := NewDataUploadDeleteAction(velerotest.NewLogger(), crClient)
+			logger, hook := logrustest.NewNullLogger()
+			action := NewDataUploadDeleteAction(logger, crClient)
 
 			require.NoError(t, action.Execute(&velero.DeleteItemActionExecuteInput{Item: toUnstructured(t, tarball), Backup: backup}))
 
 			contents := staticContents(t, crClient)
+			if tc.wantWarn != "" {
+				var warnings []string
+				for _, entry := range hook.AllEntries() {
+					if entry.Level == logrus.WarnLevel {
+						warnings = append(warnings, entry.Message)
+					}
+				}
+				assert.Contains(t, strings.Join(warnings, "\n"), tc.wantWarn)
+			}
 			if !tc.wantIssued {
-				assert.Empty(t, contents)
+				assert.Empty(t, contents, "no deletion is issued")
+				assert.Empty(t, sidecar.deleteCalls)
 				return
 			}
 			require.Len(t, contents, 1, "the static content is left to the sidecar")
