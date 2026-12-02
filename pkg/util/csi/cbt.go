@@ -37,6 +37,15 @@ type CBTInfo struct {
 	SnapshotID string
 }
 
+// ChangeIDFromVSphereCNS reports whether GetCBTInfo takes the change ID of the
+// VolumeSnapshot from the vSphere CNS annotations. That change ID is the CNS
+// change ID, not the snapshot handle the generic CSI path uses.
+func ChangeIDFromVSphereCNS(vs *snapshotv1api.VolumeSnapshot) bool {
+	return vs != nil && vs.Annotations != nil &&
+		(vs.Annotations[util.VSphereCNSChangeIDAnno] != "" ||
+			vs.Annotations[util.VSphereCNSSnapshotAnno] != "")
+}
+
 // GetCBTInfo returns the CBT info for a snapshot
 func GetCBTInfo(ctx context.Context, kubeClient kubernetes.Interface, log logrus.FieldLogger, vs *snapshotv1api.VolumeSnapshot, vsc *snapshotv1api.VolumeSnapshotContent, sourcePVName string) (CBTInfo, error) {
 	cbtInfo := CBTInfo{}
@@ -46,9 +55,7 @@ func GetCBTInfo(ctx context.Context, kubeClient kubernetes.Interface, log logrus
 
 	cbtInfo.SnapshotID = vs.Name
 
-	if vs.Annotations != nil &&
-		(vs.Annotations[util.VSphereCNSChangeIDAnno] != "" ||
-			vs.Annotations[util.VSphereCNSSnapshotAnno] != "") {
+	if ChangeIDFromVSphereCNS(vs) {
 		cbtInfo.ChangeID = vs.Annotations[util.VSphereCNSChangeIDAnno]
 
 		splitSnapshotAnno := strings.Split(vs.Annotations[util.VSphereCNSSnapshotAnno], "+")

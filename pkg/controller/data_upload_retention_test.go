@@ -45,6 +45,7 @@ import (
 	"github.com/velero-io/velero/pkg/datapath"
 	"github.com/velero-io/velero/pkg/exposer"
 	velerotest "github.com/velero-io/velero/pkg/test"
+	"github.com/velero-io/velero/pkg/util"
 	"github.com/velero-io/velero/pkg/util/csi"
 )
 
@@ -102,6 +103,11 @@ type retentionHarness struct {
 	steps       []string
 	pruneRecord bool
 	createErr   error
+	// backupVSAnnotations are the annotations of the backup VolumeSnapshot,
+	// which the exposer copies from the source VolumeSnapshot; noBackupVS
+	// leaves the backup VolumeSnapshot out.
+	backupVSAnnotations map[string]string
+	noBackupVS          bool
 }
 
 func (h *retentionHarness) client(t *testing.T, objs ...runtime.Object) kbclient.Client {
@@ -147,6 +153,11 @@ func newRetentionReconciler(t *testing.T, h *retentionHarness, du *velerov2alpha
 	r.logger = logger
 	if vsc != nil {
 		_, err := r.csiSnapshotClient.VolumeSnapshotContents().Create(t.Context(), vsc, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	if !h.noBackupVS {
+		vs := &snapshotv1api.VolumeSnapshot{ObjectMeta: metav1.ObjectMeta{Name: du.Name, Namespace: du.Namespace, Annotations: h.backupVSAnnotations}}
+		_, err := r.csiSnapshotClient.VolumeSnapshots(du.Namespace).Create(t.Context(), vs, metav1.CreateOptions{})
 		require.NoError(t, err)
 	}
 	r.csiSnapshotClient.(*snapshotv1fake.FakeSnapshotV1).PrependReactor("patch", "volumesnapshotcontents", func(action clientTesting.Action) (bool, runtime.Object, error) {
@@ -358,6 +369,55 @@ func TestOnDataUploadCompletedReleasesParent(t *testing.T) {
 			if tc.wantWarn != "" {
 				assert.Contains(t, strings.Join(warned(hook), "\n"), tc.wantWarn)
 			}
+		})
+	}
+}
+
+// TestOnDataUploadCompletedChangeIDNotASnapshotHandle proves that a
+// DataUpload asking for retention completes as without it when its change ID
+// is not a snapshot handle -- the backup VolumeSnapshot carries the vSphere
+// CNS annotations, so GetCBTInfo took the CNS change ID -- or when the backup
+// VolumeSnapshot cannot be read to tell: one update writes Completed with no
+// record, no Retain patch follows, nothing is released, and a warning says
+// why. No change ID reaches DeleteSnapshot.
+func TestOnDataUploadCompletedChangeIDNotASnapshotHandle(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+		noBackupVS  bool
+		wantWarn    string
+	}{
+		{
+			name:        "the vSphere CNS change ID annotation",
+			annotations: map[string]string{util.VSphereCNSChangeIDAnno: "cns-change-id-2"},
+			wantWarn:    "vSphere CNS annotations",
+		},
+		{
+			name:        "the vSphere CNS snapshot annotation",
+			annotations: map[string]string{util.VSphereCNSSnapshotAnno: "volume-id+snapshot-id"},
+			wantWarn:    "vSphere CNS annotations",
+		},
+		{
+			name:       "no backup VolumeSnapshot to read",
+			noBackupVS: true,
+			wantWarn:   "Failed to get the backup VolumeSnapshot",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &retentionHarness{backupVSAnnotations: tc.annotations, noBackupVS: tc.noBackupVS}
+			du := retentionDataUploadBuilder().Result()
+			r, hook := newRetentionReconciler(t, h, du, retentionBackupVSC(), nil)
+
+			r.OnDataUploadCompleted(t.Context(), du.Namespace, du.Name, datapath.Result{Backup: datapath.BackupResult{ParentChangeID: "cns-change-id-1"}})
+
+			assert.Equal(t, []string{"update:Completed:record=false"}, h.steps, "Completed without a record; no Retain, no release")
+			updated := getDataUpload(t, r, du)
+			assert.Equal(t, velerov2alpha1api.DataUploadPhaseCompleted, updated.Status.Phase)
+			assert.Nil(t, updated.Status.RetainedCSIStorageSnapshot)
+			assert.Contains(t, strings.Join(warned(hook), "\n"), tc.wantWarn)
+			static := &snapshotv1api.VolumeSnapshotContent{}
+			err := r.client.Get(t.Context(), kbclient.ObjectKey{Name: csi.TempVSCName(retentionDriver, "cns-change-id-1")}, static)
+			assert.True(t, apierrors.IsNotFound(err), "the change ID never reaches DeleteSnapshot, got %v", err)
 		})
 	}
 }
