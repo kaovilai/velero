@@ -217,7 +217,7 @@ jobs:
               \"Basic && FSBackup\", \
               \"BSL && Deletion && Snapshot\", \
               \"Backups && Deletion && FSBackup\", \
-              \"RetainedSnapshot && (Lifecycle || Release)\", \
+              \"RetainedSnapshot && (Lifecycle || Release || AutoDetect)\", \
               \"RetainedSnapshot && (Chain || Holder)\"\
             ]}" >> $GITHUB_OUTPUT
 

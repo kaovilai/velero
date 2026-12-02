@@ -103,6 +103,20 @@ volumePolicies:
       requireBaseSnapshotForDelta: true
 `, velerotest.StorageClassName)
 
+// policyOffYAML sets the volume policy parameter to false; the CSI driver's
+// SnapshotMetadataService, when it sets the field, decides over it.
+var policyOffYAML = fmt.Sprintf(`version: v1
+volumePolicies:
+- conditions:
+    storageClass:
+    - %s
+  action:
+    type: snapshot
+    parameters:
+      dataMover: velero-block
+      requireBaseSnapshotForDelta: false
+`, velerotest.StorageClassName)
+
 var RetainedSnapshotLifecycleTest = func() {
 	Context("velero-block backup retains its snapshot and the backup deletion deletes it from the storage",
 		Label("CSI", "DataMover", "BlockDataMover", "RetainedSnapshot", "Lifecycle"),
@@ -131,6 +145,13 @@ var RetainedSnapshotDegradedTest = func() {
 	)
 }
 
+var RetainedSnapshotAutoDetectTest = func() {
+	Context("the CSI driver's SnapshotMetadataService decides retention over the volume policy, which decides when the driver does not",
+		Label("CSI", "DataMover", "BlockDataMover", "RetainedSnapshot", "AutoDetect"),
+		TestFunc(&autoDetectCase{}),
+	)
+}
+
 var RetainedSnapshotReleaseTest = func() {
 	Context("a canceled DataUpload leaves no record and no snapshot, a DataUpload without the policy never retains, and the parent is untouched",
 		Label("CSI", "DataMover", "BlockDataMover", "RetainedSnapshot", "Release"),
@@ -145,6 +166,7 @@ var RetainedSnapshotReleaseTest = func() {
 type retainedSnapshotCase struct {
 	TestCase
 	policyCM string
+	offCM    string
 }
 
 func (r *retainedSnapshotCase) init(prefix string) error {
@@ -156,6 +178,7 @@ func (r *retainedSnapshotCase) init(prefix string) error {
 	r.NSIncluded = &[]string{r.CaseBaseName}
 	r.VeleroCfg.UseNodeAgent = true
 	r.policyCM = r.CaseBaseName + "-policy"
+	r.offCM = r.CaseBaseName + "-policy-off"
 	return nil
 }
 
@@ -211,6 +234,88 @@ func (r *retainedSnapshotCase) createPolicy() error {
 	return WaitForConfigMapComplete(r.Client.ClientGo, r.VeleroCfg.VeleroNamespace, r.policyCM)
 }
 
+// createPolicyOff creates the policy ConfigMap that turns retention off.
+func (r *retainedSnapshotCase) createPolicyOff() error {
+	By(fmt.Sprintf("Create the volume policy ConfigMap %s turning retention off", r.offCM))
+	if err := CreateConfigMapFromYAMLData(r.Client.ClientGo, policyOffYAML, r.offCM, r.VeleroCfg.VeleroNamespace); err != nil {
+		return err
+	}
+	return WaitForConfigMapComplete(r.Client.ClientGo, r.VeleroCfg.VeleroNamespace, r.offCM)
+}
+
+// expectNotRetained asserts a completed DataUpload that did not retain: no
+// retention key, no record, no Retain, and its snapshot gone with the cleanup.
+func (r *retainedSnapshotCase) expectNotRetained(du *velerov2alpha1api.DataUpload, obs *dataUploadObservation) {
+	Expect(du.Status.Phase).To(Equal(velerov2alpha1api.DataUploadPhaseCompleted))
+	Expect(du.Spec.DataMoverConfig).NotTo(HaveKey(velerov2alpha1api.RequireBaseSnapshotForDeltaDataMoverConfigKey))
+	Expect(du.Status.RetainedCSIStorageSnapshot).To(BeNil(), "DataUpload %s carries a record", du.Name)
+	Expect(obs.retainSeen).To(BeFalse(), "the backup content of DataUpload %s was switched to Retain", du.Name)
+	Expect(r.expectBackupSnapshotObjectsGone(du.Name)).To(Succeed())
+	Expect(obs.handle).NotTo(BeEmpty(), "the watcher never saw the backup VolumeSnapshotContent of %s", du.Name)
+	r.expectStorageSnapshotGone(obs.handle)
+}
+
+// setDriverRequiresBaseSnapshot sets spec.requireBaseSnapshotForDelta of the
+// hostpath driver's SnapshotMetadataService, or removes it when nil.
+func (r *retainedSnapshotCase) setDriverRequiresBaseSnapshot(value *bool) {
+	patch := `{"spec":{"requireBaseSnapshotForDelta":null}}`
+	if value != nil {
+		patch = fmt.Sprintf(`{"spec":{"requireBaseSnapshotForDelta":%t}}`, *value)
+	}
+	By(fmt.Sprintf("Set the SnapshotMetadataService %s: %s", hostpathDriver, patch))
+	_, stderr, err := KubectlExec(context.Background(), "patch", "snapshotmetadataservices.cbt.storage.k8s.io", hostpathDriver, "--type", "merge", "-p", patch)
+	Expect(err).NotTo(HaveOccurred(), stderr)
+}
+
+// driverRequiresBaseSnapshot reads spec.requireBaseSnapshotForDelta of the
+// hostpath driver's SnapshotMetadataService, nil when it is not set; found is
+// false when the cluster has no such object, as without the snapshot metadata
+// service installed.
+func (r *retainedSnapshotCase) driverRequiresBaseSnapshot() (value *bool, found bool) {
+	stdout, _, err := KubectlExec(context.Background(), "get", "snapshotmetadataservices.cbt.storage.k8s.io", hostpathDriver,
+		"-o", "jsonpath={.spec.requireBaseSnapshotForDelta}")
+	if err != nil {
+		return nil, false
+	}
+	switch strings.TrimSpace(stdout) {
+	case "true":
+		return ptr.To(true), true
+	case "false":
+		return ptr.To(false), true
+	default:
+		return nil, true
+	}
+}
+
+// overrideDriverRequiresBaseSnapshot sets the driver's declaration for the
+// case, and restores the value it found when the case ends. A case that
+// tests the volume policy parameter clears it (nil): the driver's
+// declaration, when set, decides over the policy, and the kind install sets
+// it to true. Without a SnapshotMetadataService there is nothing to override.
+func (r *retainedSnapshotCase) overrideDriverRequiresBaseSnapshot(value *bool) {
+	previous, found := r.driverRequiresBaseSnapshot()
+	if !found {
+		Expect(value).To(BeNil(), "no SnapshotMetadataService %s to set requireBaseSnapshotForDelta on", hostpathDriver)
+		return
+	}
+	r.setDriverRequiresBaseSnapshot(value)
+	DeferCleanup(func() { r.setDriverRequiresBaseSnapshot(previous) })
+}
+
+// backupLog returns the backup log from the object storage.
+func (r *retainedSnapshotCase) backupLog(backupName string) string {
+	out, err := exec.CommandContext(r.Ctx, r.VeleroCfg.VeleroCLI, "--namespace", r.VeleroCfg.VeleroNamespace, "backup", "logs", backupName).CombinedOutput()
+	Expect(err).NotTo(HaveOccurred(), string(out))
+	return string(out)
+}
+
+// backupWarnings returns status.warnings of the backup.
+func (r *retainedSnapshotCase) backupWarnings(backupName string) int {
+	backup := new(velerov1api.Backup)
+	Expect(r.Client.Kubebuilder.Get(r.Ctx, types.NamespacedName{Namespace: r.VeleroCfg.VeleroNamespace, Name: backupName}, backup)).To(Succeed())
+	return backup.Status.Warnings
+}
+
 // writeData overwrites the first mebibytes of the block device with random
 // data and returns the checksum of the whole device.
 func (r *retainedSnapshotCase) writeData(mebibytes int) (string, error) {
@@ -243,14 +348,23 @@ func (r *retainedSnapshotCase) exec(script string) (string, error) {
 }
 
 func (r *retainedSnapshotCase) backupArgs(backupName string, withPolicy bool) []string {
+	cm := ""
+	if withPolicy {
+		cm = r.policyCM
+	}
+	return r.backupArgsWithPolicy(backupName, cm)
+}
+
+// backupArgsWithPolicy backs up with the policy ConfigMap cm, none when empty.
+func (r *retainedSnapshotCase) backupArgsWithPolicy(backupName, cm string) []string {
 	args := []string{
 		"backup", "create", backupName, "--namespace", r.VeleroCfg.VeleroNamespace,
 		"--include-namespaces", r.CaseBaseName, "--snapshot-volumes=true",
 		"--default-volumes-to-fs-backup=false", "--snapshot-move-data=true",
 		"--data-mover", "velero-block",
 	}
-	if withPolicy {
-		args = append(args, "--resource-policies-configmap", r.policyCM)
+	if cm != "" {
+		args = append(args, "--resource-policies-configmap", cm)
 	}
 	return args
 }
@@ -258,10 +372,19 @@ func (r *retainedSnapshotCase) backupArgs(backupName string, withPolicy bool) []
 // backup runs a backup to completion while a watcher follows its DataUpload,
 // and returns the completed DataUpload and what the watcher saw.
 func (r *retainedSnapshotCase) backup(backupName string, withPolicy bool) (*velerov2alpha1api.DataUpload, *dataUploadObservation, error) {
-	By(fmt.Sprintf("Back up namespace %s as %s with the velero-block data mover (retention policy: %t)", r.CaseBaseName, backupName, withPolicy))
+	cm := ""
+	if withPolicy {
+		cm = r.policyCM
+	}
+	return r.backupWithPolicy(backupName, cm)
+}
+
+// backupWithPolicy backs up under the policy ConfigMap cm, none when empty.
+func (r *retainedSnapshotCase) backupWithPolicy(backupName, cm string) (*velerov2alpha1api.DataUpload, *dataUploadObservation, error) {
+	By(fmt.Sprintf("Back up namespace %s as %s with the velero-block data mover (policy ConfigMap: %q)", r.CaseBaseName, backupName, cm))
 	watcher := r.watchDataUpload(backupName)
 	defer watcher.stop()
-	if err := VeleroBackupExec(r.Ctx, r.VeleroCfg.VeleroCLI, r.VeleroCfg.VeleroNamespace, backupName, append(r.backupArgs(backupName, withPolicy), "--wait")); err != nil {
+	if err := VeleroBackupExec(r.Ctx, r.VeleroCfg.VeleroCLI, r.VeleroCfg.VeleroNamespace, backupName, append(r.backupArgsWithPolicy(backupName, cm), "--wait")); err != nil {
 		RunDebug(context.Background(), r.VeleroCfg.VeleroCLI, r.VeleroCfg.VeleroNamespace, backupName, "")
 		return nil, nil, err
 	}
@@ -636,6 +759,9 @@ func (r *retainedSnapshotCase) Clean() error {
 		if err := DeleteConfigMap(r.Client.ClientGo, r.VeleroCfg.VeleroNamespace, r.policyCM); err != nil && !apierrors.IsNotFound(err) {
 			fmt.Println("Fail to delete the policy ConfigMap: ", err)
 		}
+		if err := DeleteConfigMap(r.Client.ClientGo, r.VeleroCfg.VeleroNamespace, r.offCM); err != nil && !apierrors.IsNotFound(err) {
+			fmt.Println("Fail to delete the policy ConfigMap: ", err)
+		}
 	}
 	return r.TestCase.Clean()
 }
@@ -663,6 +789,7 @@ func (c *lifecycleCase) Init() error {
 }
 
 func (c *lifecycleCase) CreateResources() error {
+	c.overrideDriverRequiresBaseSnapshot(nil)
 	if err := c.createPolicy(); err != nil {
 		return err
 	}
@@ -749,6 +876,7 @@ func (c *chainCase) Init() error {
 
 func (c *chainCase) CreateResources() error {
 	c.requireCBT()
+	c.overrideDriverRequiresBaseSnapshot(nil)
 	if err := c.createPolicy(); err != nil {
 		return err
 	}
@@ -913,6 +1041,7 @@ func (c *holderCase) Init() error {
 
 func (c *holderCase) CreateResources() error {
 	c.requireCBT()
+	c.overrideDriverRequiresBaseSnapshot(nil)
 	if err := c.createPolicy(); err != nil {
 		return err
 	}
@@ -1018,6 +1147,7 @@ func (c *releaseCase) Init() error {
 }
 
 func (c *releaseCase) CreateResources() error {
+	c.overrideDriverRequiresBaseSnapshot(nil)
 	if err := c.createPolicy(); err != nil {
 		return err
 	}
@@ -1139,22 +1269,14 @@ func (c *releaseCase) cancelDataUpload() error {
 }
 
 func (c *releaseCase) backupWithoutPolicy() error {
-	du, obs, err := c.backup(c.plainBackup, false)
+	// The driver's declaration is cleared for the case, so without a policy
+	// nothing is retained.
+	du, obs, err := c.backupWithPolicy(c.plainBackup, "")
 	if err != nil {
 		return err
 	}
 	By("The DataUpload was not opted in: no requireBaseSnapshotForDelta key, no record, snapshot deleted with the backup content")
-	Expect(du.Status.Phase).To(Equal(velerov2alpha1api.DataUploadPhaseCompleted))
-	Expect(du.Spec.DataMoverConfig).NotTo(HaveKey(velerov2alpha1api.RequireBaseSnapshotForDeltaDataMoverConfigKey))
-	Expect(du.Status.RetainedCSIStorageSnapshot).To(BeNil(), "DataUpload %s without the policy carries a record", du.Name)
-	Expect(obs.retainSeen).To(BeFalse(), "the backup content of a non-retaining DataUpload was switched to Retain")
-	Expect(c.expectBackupSnapshotObjectsGone(du.Name)).To(Succeed())
-	Expect(obs.handle).NotTo(BeEmpty(), "the watcher never saw the backup VolumeSnapshotContent of %s, so the storage cannot be checked", du.Name)
-	// The sidecar deletes the snapshot after the content is gone; give it a moment.
-	Expect(wait.PollUntilContextTimeout(c.Ctx, pollInterval, cleanupTimeout, true, func(context.Context) (bool, error) {
-		exists, err := c.storageSnapshotExists(obs.handle)
-		return !exists, err
-	})).To(Succeed(), "storage snapshot %s of the non-retaining DataUpload %s was not deleted", obs.handle, du.Name)
+	c.expectNotRetained(du, obs)
 	return nil
 }
 
@@ -1216,6 +1338,7 @@ func (c *degradedCase) Init() error {
 }
 
 func (c *degradedCase) CreateResources() error {
+	c.overrideDriverRequiresBaseSnapshot(nil)
 	if err := c.createPolicy(); err != nil {
 		return err
 	}
@@ -1347,5 +1470,140 @@ func (c *degradedCase) Verify() error {
 	By("Deleting the backups succeeds: their snapshots are already gone")
 	c.deleteBackup(c.deniedBackup)
 	c.deleteBackup(c.prunedBackup)
+	return nil
+}
+
+// autoDetectCase: the hostpath driver's SnapshotMetadataService declares
+// requireBaseSnapshotForDelta, and the declaration decides over the volume
+// policy parameter. Driver true with no policy retains and releases; driver
+// true with policy false still retains, and driver false with policy true does
+// not, each with one warning naming both values; once the field is removed,
+// the policy parameter decides again.
+type autoDetectCase struct {
+	retainedSnapshotCase
+	backups [4]string
+	handles [4]string
+}
+
+func (c *autoDetectCase) Init() error {
+	if err := c.init("retain-autodetect"); err != nil {
+		return err
+	}
+	for i := range c.backups {
+		c.backups[i] = fmt.Sprintf("backup-%d-%s", i+1, c.CaseBaseName)
+	}
+	c.TestMsg = &TestMSG{
+		Desc:      "retention decided by the CSI driver's SnapshotMetadataService over the volume policy",
+		Text:      "The driver's declaration decides when set, a differing policy parameter is ignored with a warning; without the declaration the policy parameter decides",
+		FailedMSG: "Retention did not follow the driver's declaration or the volume policy's fallback",
+	}
+	return nil
+}
+
+func (c *autoDetectCase) CreateResources() error {
+	c.requireCBT()
+	stdout, _, err := KubectlExec(c.Ctx, "get", "crd", "snapshotmetadataservices.cbt.storage.k8s.io", "-o",
+		"jsonpath={.spec.versions[*].schema.openAPIV3Schema.properties.spec.properties.requireBaseSnapshotForDelta.type}")
+	if err != nil || strings.TrimSpace(stdout) == "" {
+		Skip("the SnapshotMetadataService CRD predates requireBaseSnapshotForDelta; install external-snapshot-metadata v1.2.0 or later")
+	}
+	c.overrideDriverRequiresBaseSnapshot(ptr.To(true))
+	if err := c.createPolicy(); err != nil {
+		return err
+	}
+	if err := c.createPolicyOff(); err != nil {
+		return err
+	}
+	return c.createWorkload(resource.MustParse("64Mi"))
+}
+
+// expectPolicyIgnored asserts the one warning of a backup whose volume policy
+// parameter differs from the driver's declaration, and that it counts in the
+// backup's warnings.
+func (c *autoDetectCase) expectPolicyIgnored(backupName string, policy, driver bool) {
+	warning := fmt.Sprintf("The requireBaseSnapshotForDelta parameter of the volume policy is %t, but the SnapshotMetadataService of CSI driver %s sets it to %t; following the driver and ignoring the volume policy", policy, hostpathDriver, driver)
+	By(fmt.Sprintf("The backup log of %s warns once that the policy's %t is ignored for the driver's %t, and the warning counts", backupName, policy, driver))
+	log := c.backupLog(backupName)
+	Expect(strings.Count(log, warning)).To(Equal(1), "backup log of %s", backupName)
+	Expect(c.backupWarnings(backupName)).To(BeNumerically(">=", 1))
+}
+
+// expectDecidedBy asserts the backup log line naming the decision and its
+// source, and that no policy was reported ignored.
+func (c *autoDetectCase) expectDecidedBy(backupName string, retain bool, source string, policyIgnored bool) {
+	log := c.backupLog(backupName)
+	Expect(log).To(ContainSubstring(fmt.Sprintf("Base snapshot retention: %t, decided by %s", retain, source)), "backup log of %s", backupName)
+	if !policyIgnored {
+		Expect(log).NotTo(ContainSubstring("following the driver and ignoring the volume policy"), "backup log of %s", backupName)
+	}
+}
+
+const (
+	decidedByDriver = "the CSI driver's SnapshotMetadataService"
+	decidedByPolicy = "the volume policy"
+)
+
+func (c *autoDetectCase) Backup() error {
+	By("Driver true, no policy: the driver's declaration retains")
+	if _, err := c.writeData(8); err != nil {
+		return err
+	}
+	du, obs, err := c.backupWithPolicy(c.backups[0], "")
+	if err != nil {
+		return err
+	}
+	c.handles[0] = c.expectRetained(du, obs)
+	c.expectDecidedBy(c.backups[0], true, decidedByDriver, false)
+
+	By("Driver true, policy false: the driver decides, the backup retains and releases its parent")
+	if _, err := c.writeData(16); err != nil {
+		return err
+	}
+	du, obs, err = c.backupWithPolicy(c.backups[1], c.offCM)
+	if err != nil {
+		return err
+	}
+	c.handles[1] = c.expectRetained(du, obs)
+	c.expectIncremental(du)
+	c.expectReleased(c.handles[0], c.backups[1])
+	c.expectDecidedBy(c.backups[1], true, decidedByDriver, true)
+	c.expectPolicyIgnored(c.backups[1], false, true)
+
+	By("Driver false, policy true: the driver decides, nothing is retained, the retained parent stays")
+	c.setDriverRequiresBaseSnapshot(ptr.To(false))
+	if _, err := c.writeData(24); err != nil {
+		return err
+	}
+	du, obs, err = c.backupWithPolicy(c.backups[2], c.policyCM)
+	if err != nil {
+		return err
+	}
+	c.expectNotRetained(du, obs)
+	c.expectStorageSnapshot(c.handles[1], true)
+	c.expectDecidedBy(c.backups[2], false, decidedByDriver, true)
+	c.expectPolicyIgnored(c.backups[2], true, false)
+
+	By("Field removed, policy true: the policy parameter decides and retains")
+	c.setDriverRequiresBaseSnapshot(nil)
+	if _, err := c.writeData(32); err != nil {
+		return err
+	}
+	du, obs, err = c.backupWithPolicy(c.backups[3], c.policyCM)
+	if err != nil {
+		return err
+	}
+	c.handles[3] = c.expectRetained(du, obs)
+	c.expectDecidedBy(c.backups[3], true, decidedByPolicy, false)
+	By("The retained snapshot of the second backup stays: the third did not retain, so the fourth's parent is the third")
+	c.expectStorageSnapshot(c.handles[1], true)
+	return nil
+}
+
+func (c *autoDetectCase) Verify() error {
+	By("Every backup deletes cleanly; a retaining backup's deletion removes its snapshot")
+	c.deleteBackup(c.backups[0])
+	c.deleteBackup(c.backups[2])
+	c.deleteBackup(c.backups[3], c.handles[3])
+	c.deleteBackup(c.backups[1], c.handles[1])
 	return nil
 }
