@@ -53,6 +53,7 @@ import (
 	velerov1api "github.com/velero-io/velero/pkg/apis/velero/v1"
 	velerov2alpha1api "github.com/velero-io/velero/pkg/apis/velero/v2alpha1"
 	"github.com/velero-io/velero/pkg/label"
+	"github.com/velero-io/velero/pkg/uploader"
 	velerocsi "github.com/velero-io/velero/pkg/util/csi"
 	veleroexec "github.com/velero-io/velero/pkg/util/exec"
 	velerotest "github.com/velero-io/velero/test"
@@ -1002,6 +1003,16 @@ func (c *chainCase) Restore() error {
 		if err := c.restoreAndVerify(c.backups[i], fmt.Sprintf("restore-%d-%s", i+1, c.CaseBaseName), c.checksums[i]); err != nil {
 			return err
 		}
+	}
+
+	// The block data mover's restore logs the tags of the repository
+	// snapshot it reads; the data mover pod's log reaches the node-agent log.
+	By("Each backup's repository snapshot carries its CSI snapshot handle as the cbt-snapshot-handle tag")
+	logs, _, err := KubectlExec(c.Ctx, "logs", "-n", c.VeleroCfg.VeleroNamespace, "daemonset/node-agent", "--tail=-1")
+	Expect(err).NotTo(HaveOccurred())
+	for i := range c.backups {
+		Expect(logs).To(ContainSubstring(fmt.Sprintf("%s:%s", uploader.CBTSnapshotHandleTag, c.handles[i])),
+			"no restore in the node-agent log read a repository snapshot tagged with the handle %s of backup %s", c.handles[i], c.backups[i])
 	}
 	return nil
 }
