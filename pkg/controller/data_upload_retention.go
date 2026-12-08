@@ -118,8 +118,8 @@ func (r *DataUploadReconciler) completeWithRetention(ctx context.Context, du *ve
 
 	// The parent is released only when this backup retained its own
 	// snapshot, which becomes the next backup's base.
-	if retained && result.Backup.ParentChangeID != "" && result.Backup.ParentChangeID != record.CSISnapshotHandle {
-		r.releaseBase(ctx, completed, record, result.Backup.ParentChangeID, log)
+	if retained && result.Backup.ParentSnapshotHandle != "" && result.Backup.ParentSnapshotHandle != record.CSISnapshotHandle {
+		r.releaseBase(ctx, completed, record, result.Backup.ParentSnapshotHandle, log)
 	}
 }
 
@@ -136,7 +136,9 @@ func (r *DataUploadReconciler) backupSnapshotRecord(ctx context.Context, du *vel
 }
 
 // releaseBase issues the deletion of the parent's snapshot: the handle the
-// data path reported from the parent repository snapshot's change ID, deleted
+// data path reported from the parent repository snapshot's
+// cbt-snapshot-handle tag -- never the change ID, which is not always a
+// snapshot handle -- deleted
 // with the driver, deletion secret and managed-by label of this backup's own
 // record, which the parent shares. Best effort and logged only: a snapshot
 // whose deletion is not issued stays until the deletion of the backup that

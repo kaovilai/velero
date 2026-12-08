@@ -41,10 +41,11 @@ type BackupResult struct {
 	IncrementalBytes *int64 `json:"incrementalBytes,omitempty"`
 	SourceSize       int64  `json:"sourceSize,omitempty"`
 	FallbackFull     bool   `json:"fallbackFull,omitempty"`
-	// ParentChangeID is the change ID, a CSI snapshot handle, of the parent
-	// repository snapshot the backup was taken against; empty without a
-	// parent.
-	ParentChangeID string `json:"parentChangeID,omitempty"`
+	// ParentSnapshotHandle is the cbt-snapshot-handle tag of the parent
+	// repository snapshot, the CSI handle of the base snapshot; present
+	// whenever the parent has the tag, full-read fallback included, and empty
+	// for a first backup or a parent without the tag.
+	ParentSnapshotHandle string `json:"parentSnapshotHandle,omitempty"`
 }
 
 // RestoreResult represents the result of a restore

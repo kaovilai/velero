@@ -222,8 +222,9 @@ func TestSnapshotSource(t *testing.T) {
 		expectedSize         int64
 		expectedSnapshotSize int64
 		expectedFallback     bool
-		// expectedParent is the parent repository snapshot's change ID the
-		// backup reports, set whenever it had a parent.
+		// expectedParent is the parent repository snapshot's
+		// cbt-snapshot-handle tag the backup reports, set whenever the parent
+		// has the tag.
 		expectedParent string
 		// expectedWarn is the cause a Warn line names when the incremental
 		// falls back to a full read; the data mover pod's log reaches the
@@ -281,7 +282,10 @@ func TestSnapshotSource(t *testing.T) {
 				blkup.On("Backup", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 					Return(udmrepo.Snapshot{TotalSize: 4096}, int64(256), nil)
 				repo.On("SaveSnapshot", mock.Anything, mock.MatchedBy(func(snap udmrepo.Snapshot) bool {
+					// The change ID and the snapshot handle are recorded
+					// separately: the change ID is not always a handle.
 					return snap.Tags[uploader.CBTChangeIDTag] == "cid-1" &&
+						snap.Tags[uploader.CBTSnapshotHandleTag] == "sh-1" &&
 						snap.Tags[uploader.CBTVolumeIDTag] == "vid-1" &&
 						snap.Tags["custom"] == "val" &&
 						snap.Description == "Block Uploader"
@@ -356,7 +360,45 @@ func TestSnapshotSource(t *testing.T) {
 			expectedWarn:         "parent not found",
 		},
 		{
-			name:           "an incremental reports the parent's change ID",
+			// The delta is computed against the parent's change ID, which is
+			// not a snapshot handle on vSphere CNS; the base reported for the
+			// release is the parent's handle tag.
+			name:           "an incremental reports the parent's snapshot handle tag, not its change ID",
+			forceFull:      ptr.To(false),
+			parentSnapshot: "snap-parent",
+			cbtService: func(t *testing.T) cbtservice.Service {
+				t.Helper()
+				m := cbtservicemocks.NewService(t)
+				m.On("GetChangedBlocks", mock.Anything, "snap-1", "cid-parent", mock.Anything).
+					Run(func(args mock.Arguments) {
+						record := args.Get(3).(func([]cbtservice.Range) error)
+						record([]cbtservice.Range{{Offset: 0, Length: 512}})
+					}).Return(nil)
+				return m
+			},
+			setupMocks: func(blkup *mockUploader, repo *udmrepomocks.BackupRepo) {
+				repo.On("GetSnapshot", mock.Anything, udmrepo.ID("snap-parent")).
+					Return(udmrepo.Snapshot{
+						ID:         "snap-parent",
+						RootObject: udmrepo.ObjectMetadata{ID: "root-parent"},
+						Tags:       map[string]string{uploader.CBTChangeIDTag: "cid-parent", uploader.CBTSnapshotHandleTag: "sh-parent", uploader.CBTVolumeIDTag: "vid-1"},
+					}, nil)
+				repo.On("ReadMetadata", mock.Anything, udmrepo.ID("root-parent")).
+					Return(&udmrepo.Metadata{SubObjects: []udmrepo.ObjectMetadata{{ID: "bdev-parent"}}}, nil)
+				blkup.On("Backup", mock.Anything, udmrepo.ID("bdev-parent"), mock.Anything, mock.Anything).
+					Return(udmrepo.Snapshot{TotalSize: 1024}, int64(512), nil)
+				repo.On("SaveSnapshot", mock.Anything, mock.Anything).Return(udmrepo.ID("snap-inc"), nil)
+				repo.On("Flush", mock.Anything).Return(nil)
+			},
+			expectedSnapID:       "snap-inc",
+			expectedSize:         512,
+			expectedSnapshotSize: 1024,
+			expectedParent:       "sh-parent",
+		},
+		{
+			// A parent taken before the tag existed: the incremental still
+			// works from the change ID, and no base is reported for release.
+			name:           "an incremental from a parent without the snapshot handle tag reports no base",
 			forceFull:      ptr.To(false),
 			parentSnapshot: "snap-parent",
 			cbtService: func(t *testing.T) cbtservice.Service {
@@ -380,19 +422,19 @@ func TestSnapshotSource(t *testing.T) {
 					Return(&udmrepo.Metadata{SubObjects: []udmrepo.ObjectMetadata{{ID: "bdev-parent"}}}, nil)
 				blkup.On("Backup", mock.Anything, udmrepo.ID("bdev-parent"), mock.Anything, mock.Anything).
 					Return(udmrepo.Snapshot{TotalSize: 1024}, int64(512), nil)
-				repo.On("SaveSnapshot", mock.Anything, mock.Anything).Return(udmrepo.ID("snap-inc"), nil)
+				repo.On("SaveSnapshot", mock.Anything, mock.Anything).Return(udmrepo.ID("snap-inc-untagged"), nil)
 				repo.On("Flush", mock.Anything).Return(nil)
 			},
-			expectedSnapID:       "snap-inc",
+			expectedSnapID:       "snap-inc-untagged",
 			expectedSize:         512,
 			expectedSnapshotSize: 1024,
-			expectedParent:       "cid-parent",
+			expectedParent:       "",
 		},
 		{
 			// The driver cannot compute the delta against the parent's base:
-			// the backup reads in full, still reports the parent's change ID,
-			// and one Warn line names the driver's error.
-			name:           "a full read with a parent reports the parent's change ID and logs the driver's error",
+			// the backup reads in full, still reports the parent's snapshot
+			// handle tag, and one Warn line names the driver's error.
+			name:           "a full read with a parent reports the parent's snapshot handle tag and logs the driver's error",
 			forceFull:      ptr.To(false),
 			parentSnapshot: "snap-parent",
 			cbtService: func(t *testing.T) cbtservice.Service {
@@ -408,7 +450,7 @@ func TestSnapshotSource(t *testing.T) {
 					Return(udmrepo.Snapshot{
 						ID:         "snap-parent",
 						RootObject: udmrepo.ObjectMetadata{ID: "root-parent"},
-						Tags:       map[string]string{uploader.CBTChangeIDTag: "cid-parent", uploader.CBTVolumeIDTag: "vid-1"},
+						Tags:       map[string]string{uploader.CBTChangeIDTag: "cid-parent", uploader.CBTSnapshotHandleTag: "sh-parent", uploader.CBTVolumeIDTag: "vid-1"},
 					}, nil)
 				repo.On("ReadMetadata", mock.Anything, udmrepo.ID("root-parent")).
 					Return(&udmrepo.Metadata{SubObjects: []udmrepo.ObjectMetadata{{ID: "bdev-parent"}}}, nil)
@@ -421,7 +463,7 @@ func TestSnapshotSource(t *testing.T) {
 			expectedSize:         1024,
 			expectedSnapshotSize: 1024,
 			expectedFallback:     true,
-			expectedParent:       "cid-parent",
+			expectedParent:       "sh-parent",
 			expectedWarn:         "GetMetadataDelta: base snapshot cid-parent not found",
 		},
 	}
@@ -434,7 +476,7 @@ func TestSnapshotSource(t *testing.T) {
 
 			tc.setupMocks(mockBlkup, mockRepo)
 
-			cbtSrc := cbtservice.SourceInfo{Snapshot: "snap-1", ChangeID: "cid-1", VolumeID: "vid-1"}
+			cbtSrc := cbtservice.SourceInfo{Snapshot: "snap-1", ChangeID: "cid-1", VolumeID: "vid-1", SnapshotHandle: "sh-1"}
 			snapshotTags := map[string]string{"custom": "val"}
 
 			var cbtSvc cbtservice.Service

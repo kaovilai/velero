@@ -35,15 +35,9 @@ type CBTInfo struct {
 	ChangeID   string
 	VolumeID   string
 	SnapshotID string
-}
-
-// ChangeIDFromVSphereCNS reports whether GetCBTInfo takes the change ID of the
-// VolumeSnapshot from the vSphere CNS annotations. That change ID is the CNS
-// change ID, not the snapshot handle the generic CSI path uses.
-func ChangeIDFromVSphereCNS(vs *snapshotv1api.VolumeSnapshot) bool {
-	return vs != nil && vs.Annotations != nil &&
-		(vs.Annotations[util.VSphereCNSChangeIDAnno] != "" ||
-			vs.Annotations[util.VSphereCNSSnapshotAnno] != "")
+	// SnapshotHandle is the CSI snapshot handle of the backup
+	// VolumeSnapshotContent, on either path: the change ID is not always one.
+	SnapshotHandle string
 }
 
 // GetCBTInfo returns the CBT info for a snapshot
@@ -55,7 +49,18 @@ func GetCBTInfo(ctx context.Context, kubeClient kubernetes.Interface, log logrus
 
 	cbtInfo.SnapshotID = vs.Name
 
-	if ChangeIDFromVSphereCNS(vs) {
+	if vsc.Status != nil && vsc.Status.SnapshotHandle != nil {
+		cbtInfo.SnapshotHandle = *vsc.Status.SnapshotHandle
+	} else if vsc.Spec.Source.SnapshotHandle != nil {
+		// The backup VSC is statically provisioned from the source VSC's
+		// snapshot handle; its status is populated asynchronously and may
+		// not be set yet, but the handle is already in the spec.
+		cbtInfo.SnapshotHandle = *vsc.Spec.Source.SnapshotHandle
+	}
+
+	if vs.Annotations != nil &&
+		(vs.Annotations[util.VSphereCNSChangeIDAnno] != "" ||
+			vs.Annotations[util.VSphereCNSSnapshotAnno] != "") {
 		cbtInfo.ChangeID = vs.Annotations[util.VSphereCNSChangeIDAnno]
 
 		splitSnapshotAnno := strings.Split(vs.Annotations[util.VSphereCNSSnapshotAnno], "+")
@@ -69,15 +74,7 @@ func GetCBTInfo(ctx context.Context, kubeClient kubernetes.Interface, log logrus
 			return cbtInfo, fmt.Errorf("failed to get pv %s: %w", sourcePVName, err)
 		}
 
-		if vsc.Status != nil && vsc.Status.SnapshotHandle != nil {
-			cbtInfo.ChangeID = *vsc.Status.SnapshotHandle
-		} else if vsc.Spec.Source.SnapshotHandle != nil {
-			// The backup VSC is statically provisioned from the source VSC's
-			// snapshot handle; its status is populated asynchronously and may
-			// not be set yet, but the handle is already in the spec.
-			cbtInfo.ChangeID = *vsc.Spec.Source.SnapshotHandle
-		}
-
+		cbtInfo.ChangeID = cbtInfo.SnapshotHandle
 		if pv.Spec.CSI != nil && pv.Spec.CSI.VolumeHandle != "" {
 			cbtInfo.VolumeID = pv.Spec.CSI.VolumeHandle
 		}

@@ -38,6 +38,9 @@ type parentBackupInfo struct {
 	parentObject udmrepo.ID
 	changeID     string
 	volumeID     string
+	// snapshotHandle is the parent's cbt-snapshot-handle tag, empty for a
+	// parent taken before the tag existed.
+	snapshotHandle string
 }
 
 type backupInfo struct {
@@ -83,14 +86,14 @@ func Backup(ctx context.Context, blkUp Uploader, repoWriter udmrepo.BackupRepo, 
 		return uploader.SnapshotInfo{}, false, errors.Wrapf(err, "error reset pos of block device %s", source)
 	}
 
-	snapID, backupSize, snapshotSize, fallback, parentChangeID, err := snapshotSource(ctx, repoWriter, blkUp, sourceInfo, forceFull, parentSnapshot, cbtSource, cbtService, tags, uploaderCfg, log, "Block Uploader")
+	snapID, backupSize, snapshotSize, fallback, parentSnapshotHandle, err := snapshotSource(ctx, repoWriter, blkUp, sourceInfo, forceFull, parentSnapshot, cbtSource, cbtService, tags, uploaderCfg, log, "Block Uploader")
 	snapshotInfo := uploader.SnapshotInfo{
-		ID:              snapID,
-		SnapshotSize:    snapshotSize,
-		IncrementalSize: backupSize,
-		SourceSize:      sourceInfo.size,
-		Fallback:        fallback,
-		ParentChangeID:  parentChangeID,
+		ID:                   snapID,
+		SnapshotSize:         snapshotSize,
+		IncrementalSize:      backupSize,
+		SourceSize:           sourceInfo.size,
+		Fallback:             fallback,
+		ParentSnapshotHandle: parentSnapshotHandle,
 	}
 
 	return snapshotInfo, false, err
@@ -144,6 +147,9 @@ func snapshotSource(
 	}
 
 	snap.Tags[uploader.CBTChangeIDTag] = cbtSource.ChangeID
+	// The change ID is not always the snapshot handle (vSphere CNS), so the
+	// handle the next backup releases as its base is recorded on its own.
+	snap.Tags[uploader.CBTSnapshotHandleTag] = cbtSource.SnapshotHandle
 	snap.Tags[uploader.CBTVolumeIDTag] = cbtSource.VolumeID
 	if snapshotTags != nil {
 		maps.Copy(snap.Tags, snapshotTags)
@@ -162,7 +168,7 @@ func snapshotSource(
 
 	log.Infof("Created snapshot with root %v and ID %v in %v", snap.RootObject, snapID, time.Since(snapshotStartTime).Truncate(time.Second))
 
-	return string(snapID), backupSize, snap.TotalSize, fallback, parentBackup.changeID, nil
+	return string(snapID), backupSize, snap.TotalSize, fallback, parentBackup.snapshotHandle, nil
 }
 
 func getParentBackupInfo(ctx context.Context, rep udmrepo.BackupRepo, forceFull bool, parentSnapshot string, volumeID string,
@@ -221,9 +227,10 @@ func getParentBackupInfo(ctx context.Context, rep udmrepo.BackupRepo, forceFull 
 	log.Infof("Using parent snapshot %s, start time %v, end time %v, description %s", previous.ID, previous.StartTime, previous.EndTime, previous.Description)
 
 	return parentBackupInfo{
-		parentObject: obj,
-		changeID:     previous.Tags[uploader.CBTChangeIDTag],
-		volumeID:     previous.Tags[uploader.CBTVolumeIDTag],
+		parentObject:   obj,
+		changeID:       previous.Tags[uploader.CBTChangeIDTag],
+		volumeID:       previous.Tags[uploader.CBTVolumeIDTag],
+		snapshotHandle: previous.Tags[uploader.CBTSnapshotHandleTag],
 	}, nil
 }
 

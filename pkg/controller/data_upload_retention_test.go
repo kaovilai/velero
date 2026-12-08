@@ -275,12 +275,14 @@ func TestOnDataUploadCompletedRetentionOrder(t *testing.T) {
 
 // TestOnDataUploadCompletedReleasesParent proves the release at completion:
 // when this backup retained its own snapshot, the deletion of the parent's
-// snapshot -- the change ID the data path reported, full read included -- is
+// snapshot -- the handle the data path reported from the parent's
+// cbt-snapshot-handle tag, full read included -- is
 // issued after Completed and Retain, with the driver and deletion secret of
 // the DataUpload's own record, and the callback returns without waiting for
 // the driver: the static content is left being deleted. Nothing is released
-// without a parent, when the snapshot was not retained, or when the parent is
-// the snapshot itself. A deletion that cannot be issued is logged with the
+// without a parent handle -- a first backup, or a parent taken before the tag
+// existed -- when the snapshot was not retained, or when the parent is the
+// snapshot itself. A deletion that cannot be issued is logged with the
 // handle and driver. The DataUpload is written once, by the Completed update.
 func TestOnDataUploadCompletedReleasesParent(t *testing.T) {
 	for _, tc := range []struct {
@@ -295,41 +297,43 @@ func TestOnDataUploadCompletedReleasesParent(t *testing.T) {
 	}{
 		{
 			name:         "an incremental releases its parent",
-			result:       datapath.BackupResult{ParentChangeID: baseHandle},
+			result:       datapath.BackupResult{ParentSnapshotHandle: baseHandle},
 			wantSteps:    []string{"update:Completed:record=true", "patch:Retain", "release:" + baseHandle},
 			wantReleased: true,
 		},
 		{
 			name:         "a full read with a parent releases it too",
-			result:       datapath.BackupResult{FallbackFull: true, ParentChangeID: baseHandle},
+			result:       datapath.BackupResult{FallbackFull: true, ParentSnapshotHandle: baseHandle},
 			wantSteps:    []string{"update:Completed:record=true", "patch:Retain", "release:" + baseHandle},
 			wantReleased: true,
 		},
 		{
-			name:      "no parent, nothing to release",
+			// A first backup, or a parent taken before the cbt-snapshot-handle
+			// tag existed: the backup completes and retains, nothing is released.
+			name:      "no parent snapshot handle, nothing to release",
 			result:    datapath.BackupResult{},
 			wantSteps: []string{"update:Completed:record=true", "patch:Retain"},
 		},
 		{
 			name:        "a snapshot not retained releases nothing",
-			result:      datapath.BackupResult{ParentChangeID: baseHandle},
+			result:      datapath.BackupResult{ParentSnapshotHandle: baseHandle},
 			pruneRecord: true,
 			wantSteps:   []string{"update:Completed:record=false"},
 		},
 		{
 			name:      "a failed Retain releases nothing",
-			result:    datapath.BackupResult{ParentChangeID: baseHandle},
+			result:    datapath.BackupResult{ParentSnapshotHandle: baseHandle},
 			patchErr:  errors.New("throttled"),
 			wantSteps: []string{"update:Completed:record=true", "patch:Retain"},
 		},
 		{
 			name:      "the snapshot itself is never released",
-			result:    datapath.BackupResult{ParentChangeID: retentionHandle},
+			result:    datapath.BackupResult{ParentSnapshotHandle: retentionHandle},
 			wantSteps: []string{"update:Completed:record=true", "patch:Retain"},
 		},
 		{
 			name:      "a deletion that cannot be issued is logged",
-			result:    datapath.BackupResult{ParentChangeID: baseHandle},
+			result:    datapath.BackupResult{ParentSnapshotHandle: baseHandle},
 			createErr: errors.New("the API server is unavailable"),
 			wantSteps: []string{"update:Completed:record=true", "patch:Retain", "release:" + baseHandle},
 			wantWarn:  baseHandle + " of driver " + retentionDriver,

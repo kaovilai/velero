@@ -743,6 +743,7 @@ func (e *csiSnapshotExposer) createBackupPod(
 		args = append(args, fmt.Sprintf("--change-id=%s", cbtInfo.ChangeID))
 		args = append(args, fmt.Sprintf("--volume-id=%s", cbtInfo.VolumeID))
 		args = append(args, fmt.Sprintf("--snapshot-id=%s", cbtInfo.SnapshotID))
+		args = append(args, fmt.Sprintf("--snapshot-handle=%s", cbtInfo.SnapshotHandle))
 	}
 
 	args = append(args, podInfo.logFormatArgs...)
