@@ -495,7 +495,7 @@ func (r *DataUploadReconciler) OnDataUploadCompleted(ctx context.Context, namesp
 
 	// With base snapshot retention, Completed and the record are written
 	// first, in one update, and the cleanup follows.
-	if shouldRetainSnapshot(&du) && r.changeIDIsSnapshotHandle(ctx, &du, log) {
+	if shouldRetainSnapshot(&du) {
 		r.completeWithRetention(ctx, &du, result, log)
 		return
 	}

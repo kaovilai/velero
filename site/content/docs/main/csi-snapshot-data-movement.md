@@ -146,7 +146,7 @@ volumePolicies:
       requireBaseSnapshotForDelta: true
 ```
 
-The parameter defaults to `false`, which is today's behavior: the snapshot is deleted when the backup completes. The file system data mover never retains snapshots, and neither does a volume snapshotted as a member of a VolumeGroupSnapshot, whatever the driver declares or the policy asks. A volume whose backup snapshot carries the vSphere CNS annotations is not retained either: its change ID is the CNS change ID, not a snapshot handle, and that storage does not require the base snapshot; the node-agent logs a warning and completes the data movement without retention.
+The parameter defaults to `false`, which is today's behavior: the snapshot is deleted when the backup completes. The file system data mover never retains snapshots, and neither does a volume snapshotted as a member of a VolumeGroupSnapshot, whatever the driver declares or the policy asks.
 
 When retention applies, Velero owns the retained snapshot's lifecycle:
 

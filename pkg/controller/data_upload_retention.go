@@ -42,28 +42,6 @@ func shouldRetainSnapshot(du *velerov2alpha1api.DataUpload) bool {
 		du.Spec.DataMoverConfig[velerov2alpha1api.RequireBaseSnapshotForDeltaDataMoverConfigKey] == "true"
 }
 
-// changeIDIsSnapshotHandle reports whether the change ID of the DataUpload's
-// backup is its snapshot handle, which retention needs: the release passes the
-// parent's change ID to DeleteSnapshot. It is not when the backup
-// VolumeSnapshot, which the exposer named after the DataUpload and which still
-// exists at completion, carries the vSphere CNS annotations: GetCBTInfo then
-// takes the CNS change ID. Retention is unsupported there, and that storage
-// does not require the base snapshot, so the DataUpload completes as without
-// retention, with a warning. A backup VolumeSnapshot that cannot be read is
-// treated the same way, as nothing proves the change ID is a handle.
-func (r *DataUploadReconciler) changeIDIsSnapshotHandle(ctx context.Context, du *velerov2alpha1api.DataUpload, log logrus.FieldLogger) bool {
-	vs, err := r.csiSnapshotClient.VolumeSnapshots(du.Namespace).Get(ctx, du.Name, metav1.GetOptions{})
-	if err != nil {
-		log.WithError(err).Warnf("Failed to get the backup VolumeSnapshot %s, its snapshot is not retained", du.Name)
-		return false
-	}
-	if csi.ChangeIDFromVSphereCNS(vs) {
-		log.Warn("The change ID of the backup comes from the vSphere CNS annotations, not the snapshot handle; base snapshot retention is not supported for it and the snapshot is not retained")
-		return false
-	}
-	return true
-}
-
 // completeWithRetention completes a DataUpload that opted into base snapshot
 // retention. The order is:
 //
